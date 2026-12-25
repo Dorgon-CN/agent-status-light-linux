@@ -542,6 +542,7 @@ class StatusLight(Gtk.Window):
         self.flash_ticks = 0
         self.flash_visible = True
         self.save_position_source = 0
+        self.reclamp_source = 0
         self.menu = None
 
         self.bridge = Bridge(self.on_bridge_message, self.on_bridge_exit)
@@ -562,6 +563,8 @@ class StatusLight(Gtk.Window):
         visual = screen.get_rgba_visual()
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
+        screen.connect("monitors-changed", self.on_monitor_layout_changed)
+        screen.connect("size-changed", self.on_monitor_layout_changed)
 
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("draw", self.on_draw)
@@ -625,17 +628,60 @@ class StatusLight(Gtk.Window):
         display = Gdk.Display.get_default()
         return [display.get_monitor(i).get_workarea() for i in range(display.get_n_monitors())]
 
+    def clamp_to_workarea(self, x, y, width, height):
+        """Keep the whole window inside one monitor's work area."""
+        areas = self.monitor_workareas()
+        best, best_overlap = None, 0
+        for area in areas:
+            overlap_w = min(x + width, area.x + area.width) - max(x, area.x)
+            overlap_h = min(y + height, area.y + area.height) - max(y, area.y)
+            overlap = max(0, overlap_w) * max(0, overlap_h)
+            if overlap > best_overlap:
+                best, best_overlap = area, overlap
+        if best is None:
+            display = Gdk.Display.get_default()
+            best = (display.get_primary_monitor() or display.get_monitor(0)).get_workarea()
+        max_x = best.x + max(0, best.width - width)
+        max_y = best.y + max(0, best.height - height)
+        return min(max(x, best.x), max_x), min(max(y, best.y), max_y)
+
     def startup_position(self):
         width, height = self.window_size()
         x, y = self.settings.get("windowX"), self.settings.get("windowY")
         if isinstance(x, int) and isinstance(y, int):
-            for area in self.monitor_workareas():
-                if x < area.x + area.width and x + width > area.x and y < area.y + area.height and y + height > area.y:
-                    return x, y
+            clamped = self.clamp_to_workarea(x, y, width, height)
+            if clamped != (x, y):
+                log("position %d,%d outside work area, moved to %d,%d" % (x, y, clamped[0], clamped[1]))
+            return clamped
         display = Gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         area = monitor.get_workarea()
         return area.x + max(0, (area.width - width) // 2), area.y + max(0, (area.height - height) // 2)
+
+    def on_show_request(self):
+        # Launched again from the app grid while already running: make sure the window is on screen.
+        self.move(*self.startup_position())
+        self.show_all()
+        self.present()
+        self.queue_draw()
+        return True
+
+    def on_monitor_layout_changed(self, *_args):
+        # A monitor unplugged or switched resolution: pull the window back if it is now off screen.
+        if self.reclamp_source:
+            GLib.source_remove(self.reclamp_source)
+        self.reclamp_source = GLib.timeout_add(250, self.reclamp_window)
+        return False
+
+    def reclamp_window(self):
+        self.reclamp_source = 0
+        width, height = self.window_size()
+        x, y = self.get_position()
+        clamped = self.clamp_to_workarea(x, y, width, height)
+        if clamped != (x, y):
+            log("position %d,%d outside work area, moved to %d,%d" % (x, y, clamped[0], clamped[1]))
+            self.move(*clamped)
+        return False
 
     def on_configure(self, _widget, _event):
         if self.save_position_source:
@@ -646,6 +692,12 @@ class StatusLight(Gtk.Window):
     def save_position(self):
         self.save_position_source = 0
         x, y = self.get_position()
+        width, height = self.window_size()
+        clamped = self.clamp_to_workarea(x, y, width, height)
+        if clamped != (x, y):
+            log("position %d,%d outside work area, moved to %d,%d" % (x, y, clamped[0], clamped[1]))
+            self.move(*clamped)
+            return False
         if (x, y) != (self.settings.get("windowX"), self.settings.get("windowY")):
             self.settings["windowX"], self.settings["windowY"] = x, y
             save_settings(self.settings)
@@ -1265,10 +1317,27 @@ def acquire_instance_lock():
     return handle
 
 
+def signal_running_instance():
+    """Ask the instance that holds the lock to bring its window back on screen."""
+    try:
+        with open(PID_PATH) as pid_file:
+            pid = int(pid_file.read().strip())
+        with open("/proc/%d/cmdline" % pid, "rb") as cmdline:
+            if b"status_light.py" not in cmdline.read():
+                return False
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def main():
     lock = acquire_instance_lock()
     if lock is None:
-        print("Agent Status Light 已在运行", file=sys.stderr)
+        if signal_running_instance():
+            print("Agent Status Light 已在运行，已让它重新显示", file=sys.stderr)
+        else:
+            print("Agent Status Light 已在运行", file=sys.stderr)
         return 0
     log("start pid=%d" % os.getpid())
     # WM_CLASS must match StartupWMClass in agent-status-light.desktop.
@@ -1283,6 +1352,7 @@ def main():
     window = StatusLight()
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, window.quit_app)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, window.on_show_request)
     Gtk.main()
     try:
         os.remove(PID_PATH)
